@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>clipboard-history — paste something you copied earlier, on GNOME</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #5e5e66; --bg: #fafafa; --code: #f0f0f2; --line: #e2e2e6; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ececf0; --muted: #a0a0aa; --bg: #19191c; --code: #26262b; --line: #34343a; } }
+  body { margin: 0; font: 16px/1.55 system-ui, "Cantarell", "Noto Sans", sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 56px 24px 80px; }
+  h1 { font-size: 2rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.15rem; margin: 40px 0 8px; }
+  p { margin: 8px 0; } .lead { color: var(--muted); font-size: 1.1rem; margin-bottom: 28px; }
+  pre { background: var(--code); padding: 14px 16px; border-radius: 8px; overflow-x: auto; font-size: 0.86rem; line-height: 1.5; }
+  code { font-family: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+  kbd { background: var(--code); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; font-size: 0.9em; }
+  li { margin: 4px 0; }
+  .small { color: var(--muted); font-size: 0.9rem; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>clipboard-history</h1>
+  <p class="lead">Copy something, copy something else, then paste the first one after all.</p>
+
+  <p>Press <kbd>Shift</kbd>+<kbd>Ctrl</kbd>+<kbd>H</kbd> and a small list of everything you
+  recently copied or cut appears, text and images (with thumbnails). Press
+  <kbd>Enter</kbd> on an entry and it is put back on the clipboard and pasted into the
+  window you were typing in.</p>
+  <ul>
+    <li>Type to filter, <kbd>↑</kbd>/<kbd>↓</kbd> to move, <kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>9</kbd> to pick by number, <kbd>Esc</kbd> to close.</li>
+    <li><kbd>Shift</kbd>+<kbd>Enter</kbd> pastes with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>, which terminals need.</li>
+    <li><kbd>Shift</kbd>+<kbd>Delete</kbd> forgets an entry, for good.</li>
+    <li>History survives reboots. It is kept in your home folder, readable only by you.</li>
+    <li>Tiny: one Python file, about 45&nbsp;MB of memory, nothing running between copies.</li>
+  </ul>
+  <p class="small">For GNOME on Wayland or X11. Other desktops record copies but have no
+  shortcut or auto-paste.</p>
+
+  <h2>Install</h2>
+<pre><code>curl -fsSL @BASE@/install.sh | sh</code></pre>
+  <p>On Debian, Ubuntu and their derivatives this adds the APT repository below and
+  installs the package, so updates come with your system updates. On Fedora, Arch and
+  others it installs one file in <code>~/.local/bin</code>. Either way it starts right away.</p>
+  <p class="small"><a href="install.sh">Read the script</a> before running it if you prefer.
+  Add <code>sh -s -- --uninstall</code> instead of <code>sh</code> to remove it
+  (<code>--uninstall --purge</code> also deletes your saved history).</p>
+
+  <h2>Install by hand on Debian or Ubuntu</h2>
+  <p>Add the repository once:</p>
+<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL @BASE@/clipboard-history.gpg | sudo tee /etc/apt/keyrings/clipboard-history.gpg &gt;/dev/null
+printf 'Types: deb\nURIs: @BASE@\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/clipboard-history.gpg\n' \
+  | sudo tee /etc/apt/sources.list.d/clipboard-history.sources</code></pre>
+  <p>Then install it and log out and in once (or run <code>clipboard-history --daemon &amp;</code>):</p>
+<pre><code>sudo apt update
+sudo apt install clipboard-history</code></pre>
+  <p class="small">The .deb is also attached to each
+  <a href="https://github.com/@REPO@/releases">GitHub release</a>.</p>
+
+  <h2>Remove</h2>
+<pre><code>curl -fsSL @BASE@/install.sh | sh -s -- --uninstall</code></pre>
+
+  <h2>Privacy</h2>
+  <p>Everything you copy, passwords included, is written to
+  <code>~/.local/share/clipboard-history</code> (folder <code>0700</code>, files <code>0600</code>).
+  Nothing leaves your computer. Select an entry and press <kbd>Shift</kbd>+<kbd>Delete</kbd>
+  to remove it, or delete that folder to clear everything.</p>
+
+  <p class="small"><a href="https://github.com/@REPO@">Source code</a> · MIT license</p>
+</main>
+</body>
+</html>

@@ -1,3 +1,11 @@
+clipboard-history (0.1.1) stable; urgency=medium
+
+  * First release that is published: 0.1.0 was built but its site files
+    (installer and home page) were left out of the repository by mistake.
+    No code changes.
+
+ -- clipboard-history <chernowi@users.noreply.github.com>  Wed, 09 Dec 2026 13:30:00 +0100
+
 clipboard-history (0.1.0) stable; urgency=medium
 
   * First release: text and image history, Shift+Ctrl+H popup with filter
