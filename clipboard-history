@@ -1,0 +1,546 @@
+#!/usr/bin/python3
+"""Tiny clipboard history popup for GNOME (Wayland or X11).
+
+  clipboard-history --daemon           start in background, record copies (autostart)
+  clipboard-history                    show the popup (bound to Shift+Ctrl+H)
+  clipboard-history --quit             stop the running daemon (history is saved)
+  clipboard-history --remove-shortcut  remove the Shift+Ctrl+H GNOME shortcut
+  clipboard-history --version
+
+On its first start the daemon adds a GNOME custom shortcut, Shift+Ctrl+H, that
+runs this program; it keeps the shortcut's command pointing at this file and
+does not add it again if you delete it in Settings.
+
+Text and images (shown as small thumbnails), newest first. History survives
+reboots: saved to ~/.local/share/clipboard-history (owner-only, mode 0600).
+Images are stored PNG-compressed and capped.
+Popup keys: type to filter, Up/Down to move, Enter or click to pick,
+Alt+1..9 to pick by number, Shift+Delete to forget an entry, Esc to close.
+Picking puts the entry on the clipboard and pastes it into the focused app
+(Enter = Ctrl+V, Shift+Enter = Ctrl+Shift+V for terminals).
+
+Runs through XWayland (GDK_BACKEND=x11) because a Wayland client only
+learns about clipboard changes while it has focus, while X11 clients get
+XFIXES owner-change events at any time and GNOME mirrors both clipboards.
+"""
+import hashlib
+import json
+import os
+import signal
+import sys
+
+os.environ["GDK_BACKEND"] = "x11"
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+VERSION = "0.1.0"
+APP_ID = "io.github.chernowi.ClipboardHistory"
+
+MAX_ITEMS = 50
+MAX_BYTES = 1_000_000          # longest text kept
+MAX_IMAGES = 15                # newest images kept
+MAX_IMAGE_BYTES = 64_000_000   # total PNG bytes kept across all images
+MAX_PIXELS = 50_000_000        # ignore absurdly large images
+THUMB_W, THUMB_H = 96, 56
+PREVIEW_CHARS = 120
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "clipboard-history")
+INDEX_FILE = os.path.join(DATA_DIR, "history.json")
+SAVE_DELAY_S = 1  # batch bursts of copies into one write
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "clipboard-history")
+SHORTCUT_MARKER = os.path.join(CONFIG_DIR, "shortcut-added")
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
+SHORTCUT_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipboard-history/"
+SHORTCUT_KEYS = "<Shift><Control>h"
+
+CSS = b"""
+.clip-popup { border: 1px solid alpha(currentColor, 0.35); }
+.clip-num { opacity: 0.5; font-size: 0.85em; min-width: 1.2em; }
+"""
+
+
+KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V = 29, 42, 47  # evdev keycodes
+RD_NAME = "org.gnome.Mutter.RemoteDesktop"
+
+
+def open_remote_desktop():
+    """Start a GNOME RemoteDesktop session used only to inject key presses.
+
+    Mutter allows this for the logged-in user without a prompt, and it is the
+    only way to type into native Wayland windows (XTest reaches X11 ones only).
+    """
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    manager = Gio.DBusProxy.new_sync(bus, 0, None, RD_NAME, "/org/gnome/Mutter/RemoteDesktop", RD_NAME, None)
+    path = manager.call_sync("CreateSession", None, 0, -1, None).unpack()[0]
+    session = Gio.DBusProxy.new_sync(bus, 0, None, RD_NAME, path, RD_NAME + ".Session", None)
+    session.call_sync("Start", None, 0, -1, None)
+    return session
+
+
+def shortcut_settings():
+    """(media-keys settings, our custom-keybinding settings), or None off GNOME."""
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None or source.lookup(MEDIA_KEYS + ".custom-keybinding", True) is None:
+        return None
+    return (
+        Gio.Settings.new(MEDIA_KEYS),
+        Gio.Settings.new_with_path(MEDIA_KEYS + ".custom-keybinding", SHORTCUT_PATH),
+    )
+
+
+def ensure_shortcut(command):
+    """Add the Shift+Ctrl+H shortcut once, and keep its command up to date."""
+    settings = shortcut_settings()
+    if settings is None:
+        return
+    keys, ours = settings
+    paths = list(keys.get_strv("custom-keybindings"))
+    if SHORTCUT_PATH in paths:
+        if ours.get_string("command") != command:
+            ours.set_string("command", command)
+    elif os.path.exists(SHORTCUT_MARKER):
+        return  # the user removed it; respect that
+    else:
+        ours.set_string("name", "Clipboard history")
+        ours.set_string("command", command)
+        ours.set_string("binding", SHORTCUT_KEYS)
+        keys.set_strv("custom-keybindings", paths + [SHORTCUT_PATH])
+    Gio.Settings.sync()
+    if not os.path.exists(SHORTCUT_MARKER):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        open(SHORTCUT_MARKER, "w").close()
+
+
+def remove_shortcut():
+    settings = shortcut_settings()
+    if settings is not None:
+        keys, ours = settings
+        paths = [p for p in keys.get_strv("custom-keybindings") if p != SHORTCUT_PATH]
+        keys.set_strv("custom-keybindings", paths)
+        for key in ("name", "command", "binding"):
+            ours.reset(key)
+        Gio.Settings.sync()
+    try:
+        os.remove(SHORTCUT_MARKER)  # a later reinstall adds it again
+    except FileNotFoundError:
+        pass
+
+
+def daemon_running():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        reply = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "NameHasOwner", GLib.Variant("(s)", (APP_ID,)), None, 0, -1, None,
+        )
+        return reply.unpack()[0]
+    except GLib.Error:
+        return False
+
+
+class Entry:
+    """One history item: text, or an image (png bytes + small thumbnail)."""
+
+    def __init__(self, key, text=None, png=None, thumb=None, size=None):
+        self.key = key
+        self.text = text
+        self.png = png
+        self.thumb = thumb
+        self.size = size
+        self.search = text.lower() if text is not None else "image %dx%d" % size
+
+    def pixbuf(self):
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(self.png)
+        loader.close()
+        return loader.get_pixbuf()
+
+
+def make_thumb(pb):
+    w, h = pb.get_width(), pb.get_height()
+    scale = min(THUMB_W / w, THUMB_H / h, 1.0)
+    return pb.scale_simple(
+        max(1, int(w * scale)), max(1, int(h * scale)), GdkPixbuf.InterpType.BILINEAR
+    )
+
+
+def make_image_entry(pb):
+    w, h = pb.get_width(), pb.get_height()
+    if w * h > MAX_PIXELS:
+        return None
+    digest = hashlib.blake2b(pb.get_pixels(), digest_size=16).digest()
+    ok, png = pb.save_to_bufferv("png", ["compression"], ["1"])  # fast, still small
+    if not ok:
+        return None
+    return Entry(("img", w, h, digest), png=png, thumb=make_thumb(pb), size=(w, h))
+
+
+def write_private(path, data):
+    """Write atomically, readable by the owner only (history may hold secrets)."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def image_file(entry):
+    return entry.key[3].hex() + ".png"
+
+
+def save_history(history):
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    items, keep = [], set()
+    for e in history:
+        if e.png is None:
+            items.append({"text": e.text})
+            continue
+        name = image_file(e)
+        keep.add(name)
+        path = os.path.join(DATA_DIR, name)
+        if not os.path.exists(path):  # images never change, write each once
+            write_private(path, e.png)
+        items.append({"image": name, "w": e.size[0], "h": e.size[1]})
+    write_private(INDEX_FILE, json.dumps(items).encode())
+    for name in os.listdir(DATA_DIR):
+        if name.endswith(".png") and name not in keep:
+            os.remove(os.path.join(DATA_DIR, name))
+
+
+def load_history():
+    try:
+        with open(INDEX_FILE, "rb") as f:
+            items = json.load(f)
+    except (OSError, ValueError):
+        return []
+    history = []
+    for item in items:
+        try:
+            if "text" in item:
+                history.append(Entry(item["text"], text=item["text"]))
+                continue
+            name, w, h = item["image"], item["w"], item["h"]
+            with open(os.path.join(DATA_DIR, name), "rb") as f:
+                entry = Entry(("img", w, h, bytes.fromhex(name[:-4])), png=f.read(), size=(w, h))
+            entry.thumb = make_thumb(entry.pixbuf())
+            history.append(entry)
+        except (OSError, ValueError, KeyError, GLib.Error) as err:
+            print("clipboard-history: skipping saved item:", err, file=sys.stderr)
+    return history[:MAX_ITEMS]
+
+
+class Popup(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(title="Clipboard history")
+        self.app = app
+        self.seen_active = False
+
+        self.set_decorated(False)
+        self.set_default_size(560, 420)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.get_style_context().add_class("clip-popup")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        self.add(box)
+
+        self.entry = Gtk.SearchEntry()
+        self.entry.connect("search-changed", lambda *_: self.refill())
+        box.pack_start(self.entry, False, False, 0)
+
+        self.sw = Gtk.ScrolledWindow()
+        self.sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box.pack_start(self.sw, True, True, 0)
+
+        self.list = Gtk.ListBox()
+        self.list.set_selection_mode(Gtk.SelectionMode.BROWSE)
+        self.list.connect("row-activated", lambda _l, row: self.pick(row.entry))
+        self.sw.add(self.list)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("notify::is-active", self.on_active)
+        self.connect("destroy", lambda *_: setattr(app, "win", None))
+        self.refill()
+
+    def refill(self):
+        for row in self.list.get_children():
+            self.list.remove(row)
+        query = self.entry.get_text().lower()
+        shown = [e for e in self.app.history if query in e.search]
+        for i, entry in enumerate(shown):
+            self.list.add(self.make_row(i, entry))
+        if not shown:
+            label = Gtk.Label(label="Nothing copied yet" if not query else "No match")
+            label.set_sensitive(False)
+            label.set_margin_top(12)
+            self.list.add(label)
+            self.list.get_row_at_index(0).entry = None
+        self.list.show_all()
+        first = self.list.get_row_at_index(0)
+        if first:
+            self.list.select_row(first)
+
+    def make_row(self, index, entry):
+        row = Gtk.ListBoxRow()
+        row.entry = entry
+        hbox = Gtk.Box(spacing=8)
+        hbox.set_border_width(4)
+        num = Gtk.Label(label=str(index + 1) if index < 9 else "")
+        num.get_style_context().add_class("clip-num")
+        hbox.pack_start(num, False, False, 0)
+        if entry.png is not None:
+            frame = Gtk.Box()
+            frame.set_size_request(THUMB_W, -1)
+            frame.pack_start(Gtk.Image.new_from_pixbuf(entry.thumb), False, False, 0)
+            hbox.pack_start(frame, False, False, 0)
+            w, h = entry.size
+            label = Gtk.Label(label="Image %d×%d  ·  %d KB" % (w, h, len(entry.png) // 1024), xalign=0)
+        else:
+            preview = " ".join(entry.text.split())[:PREVIEW_CHARS]
+            label = Gtk.Label(label=preview, xalign=0)
+            label.set_tooltip_text(entry.text[:600])
+        label.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        hbox.pack_start(label, True, True, 0)
+        row.add(hbox)
+        return row
+
+    def selected(self):
+        row = self.list.get_selected_row()
+        return row.entry if row else None
+
+    def move(self, delta):
+        rows = self.list.get_children()
+        cur = self.list.get_selected_row()
+        if not rows or cur is None:
+            return
+        new = rows[max(0, min(len(rows) - 1, cur.get_index() + delta))]
+        self.list.select_row(new)
+        a = new.get_allocation()
+        adj = self.sw.get_vadjustment()
+        if a.y < adj.get_value():
+            adj.set_value(a.y)
+        elif a.y + a.height > adj.get_value() + adj.get_page_size():
+            adj.set_value(a.y + a.height - adj.get_page_size())
+
+    def pick(self, entry, terminal=False):
+        if entry is None:
+            return
+        self.app.copy(entry)
+        self.app.paste_soon(terminal)
+        self.destroy()
+
+    def on_key(self, _w, ev):
+        key = ev.keyval
+        state = ev.state & Gtk.accelerator_get_default_mod_mask()
+        if key == Gdk.KEY_Escape:
+            self.destroy()
+        elif key == Gdk.KEY_Down:
+            self.move(1)
+        elif key == Gdk.KEY_Up:
+            self.move(-1)
+        elif key == Gdk.KEY_Page_Down:
+            self.move(8)
+        elif key == Gdk.KEY_Page_Up:
+            self.move(-8)
+        elif key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            # Shift+Enter pastes with Ctrl+Shift+V, which terminals need.
+            self.pick(self.selected(), terminal=bool(state & Gdk.ModifierType.SHIFT_MASK))
+        elif state == Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= key <= Gdk.KEY_9:
+            row = self.list.get_row_at_index(key - Gdk.KEY_1)
+            if row:
+                self.pick(row.entry)
+        elif key == Gdk.KEY_Delete and state == Gdk.ModifierType.SHIFT_MASK:
+            entry = self.selected()
+            if entry in self.app.history:
+                self.app.forget(entry)
+                self.refill()
+        else:
+            return False
+        return True
+
+    def on_active(self, *_):
+        # Close when focus leaves; ignore the initial not-yet-focused state.
+        if self.is_active():
+            self.seen_active = True
+        elif self.seen_active:
+            GLib.idle_add(self.destroy)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.add_main_option(
+            "daemon", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+            "start in background without showing the popup", None,
+        )
+        self.add_main_option(
+            "quit", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+            "stop the running daemon", None,
+        )
+        self.add_main_option(
+            "remove-shortcut", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+            "remove the Shift+Ctrl+H GNOME shortcut", None,
+        )
+        self.add_main_option(
+            "version", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+            "print the version", None,
+        )
+        self.history = []
+        self.win = None
+        self.clip = None
+        self.ignore_until = 0  # skip the owner-change caused by our own pick
+        self.rd = None  # Mutter RemoteDesktop session, opened on first paste
+        self.save_id = 0  # pending delayed save
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()
+        self.history = load_history()
+        # Logout/shutdown sends SIGTERM: quit cleanly so do_shutdown saves.
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.on_sigterm)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self.clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.clip.connect("owner-change", lambda *_: self.capture())
+        self.capture()
+        try:
+            ensure_shortcut(os.path.abspath(sys.argv[0]))
+        except (OSError, GLib.Error) as err:
+            print("clipboard-history: could not set up the shortcut:", err, file=sys.stderr)
+
+    def do_shutdown(self):
+        if self.save_id:
+            GLib.source_remove(self.save_id)
+            self.save()
+        Gtk.Application.do_shutdown(self)
+
+    def on_sigterm(self):
+        self.release()
+        self.quit()
+        return False
+
+    def schedule_save(self):
+        if not self.save_id:
+            self.save_id = GLib.timeout_add_seconds(SAVE_DELAY_S, self.save)
+
+    def save(self):
+        self.save_id = 0
+        try:
+            save_history(self.history)
+        except OSError as err:
+            print("clipboard-history: save failed:", err, file=sys.stderr)
+        return False
+
+    def forget(self, entry):
+        self.history.remove(entry)
+        self.schedule_save()
+
+    def do_handle_local_options(self, options):
+        # These run in the calling process, without a display or a daemon.
+        if options.contains("version"):
+            print("clipboard-history", VERSION)
+            return 0
+        if options.contains("remove-shortcut"):
+            remove_shortcut()
+            return 0
+        if options.contains("quit") and not daemon_running():
+            return 0
+        return -1  # go on: forward to the running daemon, or become it
+
+    def do_command_line(self, cmdline):
+        options = cmdline.get_options_dict()
+        if options.contains("quit"):
+            self.release()
+            self.quit()
+        elif not options.contains("daemon"):
+            self.show_popup()
+        return 0
+
+    def capture(self):
+        if GLib.get_monotonic_time() >= self.ignore_until:
+            self.clip.request_targets(self.on_targets)
+
+    def on_targets(self, clip, atoms, _n):
+        # Prefer text: apps copying cells or rich text offer an image too.
+        if not atoms:
+            return
+        if Gtk.targets_include_text(atoms):
+            clip.request_text(self.on_text)
+        elif Gtk.targets_include_image(atoms, False):
+            clip.request_image(self.on_image)
+
+    def on_text(self, _clip, text):
+        if not text or not text.strip() or len(text) > MAX_BYTES:
+            return
+        self.add(Entry(text, text=text))
+
+    def on_image(self, _clip, pixbuf):
+        entry = make_image_entry(pixbuf) if pixbuf else None
+        if entry:
+            self.add(entry)
+
+    def add(self, entry):
+        self.history = [e for e in self.history if e.key != entry.key]
+        self.history.insert(0, entry)
+        del self.history[MAX_ITEMS:]
+        images = [e for e in self.history if e.png is not None]
+        total = sum(len(e.png) for e in images)
+        while images and (len(images) > MAX_IMAGES or total > MAX_IMAGE_BYTES):
+            old = images.pop()  # oldest image
+            total -= len(old.png)
+            self.history.remove(old)
+        self.schedule_save()
+
+    def paste_soon(self, terminal=False):
+        # Wait for the popup to close, focus to return and the clipboard to
+        # reach the focused app, then type Ctrl+V (Ctrl+Shift+V for terminals).
+        GLib.timeout_add(150, self.send_paste, terminal)
+
+    def send_paste(self, terminal):
+        keys = [KEY_LEFTCTRL] + ([KEY_LEFTSHIFT] if terminal else []) + [KEY_V]
+        for _attempt in (0, 1):  # second try reopens a session that went stale
+            try:
+                if self.rd is None:
+                    self.rd = open_remote_desktop()
+                for code in keys:
+                    self.rd.call_sync("NotifyKeyboardKeycode", GLib.Variant("(ub)", (code, True)), 0, -1, None)
+                for code in reversed(keys):
+                    self.rd.call_sync("NotifyKeyboardKeycode", GLib.Variant("(ub)", (code, False)), 0, -1, None)
+                break
+            except GLib.Error:
+                self.rd = None
+        return False
+
+    def copy(self, entry):
+        """Put an entry back on the clipboard and move it to the top."""
+        self.history = [e for e in self.history if e is not entry]
+        self.history.insert(0, entry)
+        self.schedule_save()
+        self.ignore_until = GLib.get_monotonic_time() + 500_000
+        if entry.png is not None:
+            self.clip.set_image(entry.pixbuf())
+        else:
+            self.clip.set_text(entry.text, -1)
+
+    def show_popup(self):
+        if self.win is None:
+            self.win = Popup(self)
+            self.win.show_all()
+        self.win.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(App().run(sys.argv))

@@ -1,0 +1,18 @@
+Package: clipboard-history
+Version: @VERSION@
+Architecture: all
+Maintainer: @MAINTAINER@
+Installed-Size: @SIZE@
+Section: utils
+Priority: optional
+Homepage: https://github.com/chernowi/clipboard-history
+Depends: python3 (>= 3.8),
+ python3-gi,
+ gir1.2-gtk-3.0
+Description: clipboard history popup for GNOME
+ Remembers the text and images you copy or cut and shows them in a small
+ popup when you press Shift+Ctrl+H. Pick an entry with Enter and it is put
+ back on the clipboard and pasted into the window you were typing in.
+ .
+ Works on GNOME with Wayland or X11. History survives reboots and is kept
+ in your home folder, readable only by you.

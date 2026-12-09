@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Clipboard History
+Comment=Remembers what you copy; Shift+Ctrl+H shows the list
+Exec=clipboard-history --daemon
+Icon=edit-paste
+NoDisplay=true
+OnlyShowIn=GNOME;
+X-GNOME-Autostart-enabled=true
