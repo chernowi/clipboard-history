@@ -24,6 +24,8 @@ set -eu
 
 BASE="@BASE@"
 VERSION="@VERSION@"
+# SHA-256 of the program this installer downloads for per-user installs.
+PROGRAM_SHA256="@PROGRAM_SHA256@"
 
 APP_ID=io.github.chernowi.ClipboardHistory
 KEYRING=/etc/apt/keyrings/clipboard-history.gpg
@@ -43,6 +45,12 @@ fetch() { # fetch URL FILE
     if have curl; then curl -fsSL --retry 3 -o "$2" "$1"
     elif have wget; then wget -q -O "$2" "$1"
     else die "needs curl or wget"; fi
+}
+
+sha256_of() {
+    if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+    elif have shasum; then shasum -a 256 "$1" | cut -d' ' -f1
+    else die "needs sha256sum to check the download"; fi
 }
 
 url_exists() {
@@ -186,6 +194,8 @@ install_user() {
     ensure_gtk || die "needs Python 3 with the GTK 3 bindings at /usr/bin/python3. Debian/Ubuntu: python3-gi gir1.2-gtk-3.0. Fedora: python3-gobject gtk3. Arch: python-gobject gtk3."
     say "Downloading clipboard-history $VERSION…"
     fetch "$BASE/clipboard-history" "$TMP/clipboard-history"
+    [ "$(sha256_of "$TMP/clipboard-history")" = "$PROGRAM_SHA256" ] ||
+        die "the downloaded program doesn't match this installer's checksum, so nothing was installed. If the site was updated in the last few minutes, try again; otherwise please report it."
     stop_running
     mkdir -p "$BIN_DIR" "$CONFIG_HOME/autostart"
     install -m 0755 "$TMP/clipboard-history" "$USER_BIN"

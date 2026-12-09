@@ -12,14 +12,22 @@ BASE="${4:?base url}"; REPO="${5:?owner/repo}"; VERSION="${6:?version}"
 
 packaging/make-apt-repo.sh "$DEBS" "$SITE" "$KEY"
 
-for f in index.html install.sh; do
-    sed -e "s|@BASE@|$BASE|g" -e "s|@REPO@|$REPO|g" -e "s|@VERSION@|$VERSION|g" \
-        "packaging/site/$f" > "$SITE/$f"
-done
-if grep -n '@[A-Z]*@' "$SITE/install.sh" "$SITE/index.html"; then echo 'unfilled placeholder' >&2; exit 1; fi
+fill() { # fill TEMPLATE [extra sed args] -> stdout
+    local template=$1; shift
+    sed -e "s|@BASE@|$BASE|g" -e "s|@REPO@|$REPO|g" -e "s|@VERSION@|$VERSION|g" "$@" "packaging/site/$template"
+}
 
 # The per-user install downloads the program itself from the site. Take it
-# from the package, so it is always the released version.
+# from the package, so it is always the released version, and give
+# install.sh its checksum.
 DEB=$(ls "$DEBS"/clipboard-history_*_all.deb | head -n1)
 dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/clipboard-history > "$SITE/clipboard-history"
 test -s "$SITE/clipboard-history"
+PROGRAM_SHA256=$(sha256sum "$SITE/clipboard-history" | cut -d' ' -f1)
+
+# install.sh first: the page shows its checksum.
+fill install.sh -e "s|@PROGRAM_SHA256@|$PROGRAM_SHA256|g" > "$SITE/install.sh"
+INSTALL_SHA256=$(sha256sum "$SITE/install.sh" | cut -d' ' -f1)
+fill index.html -e "s|@INSTALL_SHA256@|$INSTALL_SHA256|g" > "$SITE/index.html"
+if grep -n '@[A-Z0-9_]*@' "$SITE/install.sh" "$SITE/index.html"; then echo 'unfilled placeholder' >&2; exit 1; fi
+(cd "$SITE" && sha256sum install.sh clipboard-history > SHA256SUMS)

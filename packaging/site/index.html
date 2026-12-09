@@ -205,6 +205,20 @@
   .support { padding-top: 34px; }
   .support .btn { margin: 6px 0 14px; }
 
+  /* checking the installer */
+  .check { margin-top: 56px; padding-top: 40px; border-top: 1px solid var(--rule); }
+  .check h3 { font-size: 1.35rem; margin-bottom: 18px; }
+  .check-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px 48px; align-items: start; }
+  @media (max-width: 860px) { .check-grid { grid-template-columns: 1fr; } }
+  .check-grid h4 { margin: 0 0 8px; font-size: 1rem; }
+  .check-grid h4 + p, .check-grid pre + p { margin-top: 0; }
+  .check-grid * + h4 { margin-top: 26px; }
+  .does { margin: 0 0 18px; padding-left: 1.1em; }
+  .does li { margin: 6px 0; }
+  details.script { border-bottom: 1px solid var(--rule); }
+  .check-grid > div:last-child pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  details.script pre { max-height: 440px; overflow: auto; font-size: .8rem; }
+
   footer { border-top: 1px solid var(--rule); padding: 34px 0 48px; font-size: .92rem; color: var(--muted); }
   footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 28px; }
   footer a { color: var(--muted); }
@@ -343,7 +357,7 @@
           The script installs one file in <code>~/.local/bin</code> and a login entry, plus the GTK&nbsp;3 Python
           bindings if they're missing. Run it again to update.</li>
       </ul>
-      <p class="small muted">Either way it starts right away. <a href="install.sh">Read the script</a> before running it if you prefer.</p>
+      <p class="small muted">Either way it starts right away. <a href="#check">See what the script does and check it</a> before running it.</p>
     </div>
     <div>
       <details>
@@ -367,6 +381,48 @@ sudo apt install clipboard-history</code></pre>
           <p class="small muted">Add <code>--purge</code> after <code>--uninstall</code> to delete your saved history too.</p>
         </div>
       </details>
+    </div>
+  </div>
+  <div class="wrap check" id="check">
+    <h3>Check the script before you run it</h3>
+    <div class="check-grid">
+      <div>
+        <h4>What it does</h4>
+        <ul class="does">
+          <li>On Debian, Ubuntu and their derivatives: saves the signing key in <code>/etc/apt/keyrings</code>, adds
+          <code>/etc/apt/sources.list.d/clipboard-history.sources</code>, and installs the <code>clipboard-history</code> package with APT.</li>
+          <li>Everywhere else: installs the GTK&nbsp;3 Python bindings with your package manager if they're missing,
+          then puts the program in <code>~/.local/bin</code> and a login entry in <code>~/.config/autostart</code>.
+          It checks the program's SHA-256 checksum before installing it.</li>
+          <li>Uses <code>sudo</code> only for those system changes, so it may ask for your password.</li>
+          <li>On an Ubuntu release past its end of life, asks before pointing APT at old-releases.ubuntu.com,
+          and keeps a backup of each file it changes in <code>/var/backups/clipboard-history</code>.</li>
+          <li>Starts clipboard-history, which adds the <kbd>Shift</kbd>+<kbd>Ctrl</kbd>+<kbd>H</kbd> shortcut on its first start.</li>
+          <li>Downloads only from this site and your distribution's own servers. It sends nothing about your computer anywhere.</li>
+        </ul>
+        <details class="script">
+          <summary>Show the whole script</summary>
+          <div><pre><code data-script>Loading…</code></pre></div>
+        </details>
+      </div>
+      <div>
+        <h4>Download it, check it, then run it</h4>
+<pre><code>curl -fsSLO @BASE@/install.sh
+echo "@INSTALL_SHA256@  install.sh" | sha256sum -c
+less install.sh
+sh install.sh</code></pre>
+        <p class="small muted">The second line prints <code>install.sh: OK</code> only if the file is exactly
+        the one this page was built with. <code>less</code> lets you read it; press <kbd>q</kbd> to quit.</p>
+        <h4>Check where it came from</h4>
+        <p class="small">This site is built in public by GitHub Actions from this
+        <a href="https://github.com/@REPO@">repository's source</a>. Each build records which commit and workflow made
+        <code>install.sh</code>, the program and the APT signing key, signed and kept in Sigstore's public log. With the GitHub CLI, check your download against that record:</p>
+<pre><code>gh attestation verify install.sh --repo @REPO@</code></pre>
+        <p class="small muted">It fails if the file was changed after the build, wherever that happened, this site
+        included. Every build's record is listed under the repository's
+        <a href="https://github.com/@REPO@/attestations">attestations</a>, and the script's template is
+        <a href="https://github.com/@REPO@/blob/main/packaging/site/install.sh">packaging/site/install.sh</a>.</p>
+      </div>
     </div>
   </div>
 </section>
@@ -672,6 +728,22 @@ sudo apt install clipboard-history</code></pre>
         btn.textContent = "Press Ctrl+C";
       }
       setTimeout(() => { btn.textContent = "Copy"; }, 1800);
+    });
+  });
+
+  // "Show the whole script": load install.sh from this site when opened.
+  document.querySelectorAll("details.script").forEach(d => {
+    d.addEventListener("toggle", async () => {
+      const code = d.querySelector("[data-script]");
+      if (!d.open || code.dataset.loaded) return;
+      try {
+        const res = await fetch("install.sh", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        code.textContent = await res.text();
+        code.dataset.loaded = "1";
+      } catch (err) {
+        code.textContent = `Couldn't load install.sh (${err.message}). Open it directly: install.sh`;
+      }
     });
   });
 
