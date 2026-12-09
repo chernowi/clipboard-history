@@ -88,6 +88,14 @@ GitHub Pages site (signed APT repository + `install.sh`).
 One-time setup: enable Pages with the "GitHub Actions" source, and add the repository
 secret `APT_SIGNING_KEY` (an armored GPG private key without a passphrase).
 
+The web page and `install.sh` live in `packaging/site/`. Pushing a change there to `main`
+runs the Site workflow, which republishes GitHub Pages with the latest release's package,
+so the page can change without a new release.
+
+The suggestions form on the page opens a prefilled GitHub issue. To receive suggestions
+by email instead, put a [Web3Forms](https://web3forms.com) access key in its
+`data-access-key` attribute; the GitHub issue stays available as a link.
+
 ## License
 
 MIT
